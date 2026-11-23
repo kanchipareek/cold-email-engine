@@ -1,0 +1,94 @@
+# ------------------------------------------------------------------
+# Lead Gen Engine - configuration
+# Copy this file to config.yaml and edit it.
+# ------------------------------------------------------------------
+
+# Leave true until you have tested everything. In dry run, emails are
+# written to data/outbox/*.eml instead of being sent.
+dry_run: true
+
+sender:
+  from_name: "Your Name"
+  company_name: "Your Company"
+  postal_address: "Your business address, City, Country"   # required by CAN-SPAM
+  timezone: "Asia/Kolkata"        # timezone used for the sending window
+  send_days: [0, 1, 2, 3, 4]      # 0 = Monday ... 6 = Sunday
+  window_start: "10:00"
+  window_end: "18:00"
+  min_gap_seconds: 90             # random gap between two sends from one inbox
+  max_gap_seconds: 240
+
+# New inboxes start low and ramp up daily until daily_cap.
+warmup:
+  start_per_day: 5
+  increase_per_day: 2
+
+# --- Capacity maths -------------------------------------------------
+# 10,000 emails/month over ~22 sending days = ~455/day.
+# At 25/day per inbox that is ~19 inboxes. Use 2-3 inboxes per domain,
+# i.e. 7-10 secondary domains. Never use your main company domain.
+# Passwords live in the .env file, referenced by password_env.
+inboxes:
+  - email: "alex@trygetacme.com"
+    smtp_host: "smtp.gmail.com"     # Google Workspace
+    smtp_port: 587
+    imap_host: "imap.gmail.com"     # for reply / bounce tracking
+    password_env: "INBOX_1_PASSWORD"  # use an App Password, not your login password
+    daily_cap: 25
+  - email: "alex@getacmehq.com"
+    smtp_host: "smtp.office365.com"  # Microsoft 365
+    smtp_port: 587
+    imap_host: "outlook.office365.com"
+    password_env: "INBOX_2_PASSWORD"
+    daily_cap: 25
+  # ...add the rest of your inboxes the same way
+
+# --- The email sequence ----------------------------------------------
+# Placeholders: {first_name} {last_name} {company} {title} {city}
+#               {industry} {icebreaker} {sender_name} {sender_company}
+# A step with no subject is sent as a reply in the same thread.
+sequence:
+  - subject: "quick question, {first_name}"
+    body: |
+      Hi {first_name},
+
+      {icebreaker}
+
+      We help companies like {company} <the specific result you deliver>
+      without <the usual pain>.
+
+      Worth a 15-minute call next week?
+  - wait_days: 3
+    body: |
+      Hi {first_name}, bumping this in case it got buried.
+      Happy to send a 2-minute summary instead of a call if that's easier.
+  - wait_days: 5
+    body: |
+      Last note from me, {first_name}. If <problem> isn't a priority at
+      {company} right now, no worries - I'll close the loop here.
+
+verification:
+  mode: "mx"                 # "mx" (built-in, free) or "trust" (use CSV status only)
+  accept: ["valid"]          # add "unknown" or "risky" to be less strict
+
+personalization:
+  enabled: true
+  # Ollama:    http://localhost:11434/v1   (model e.g. "llama3.1:8b")
+  # LM Studio: http://localhost:1234/v1    (model = the name LM Studio shows)
+  base_url: "http://localhost:11434/v1"
+  model: "llama3.1:8b"
+  on_llm_down: "retry"       # "retry" (wait for LLM) or "fallback"
+  fallback: "I came across {company} and wanted to reach out."
+
+reply_tracking:
+  enabled: true
+  poll_minutes: 10
+
+engine:
+  tick_seconds: 20
+  max_retries: 4
+  batch_size: 25
+
+web:
+  host: "127.0.0.1"
+  port: 5050
