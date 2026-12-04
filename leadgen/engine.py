@@ -112,34 +112,137 @@ class Engine:
                 continue
             step = lead["step"]
             msg = build_message(self.cfg, inbox, lead, step)
+            # Write-ahead: record the attempt BEFORE handing it to SMTP. If we
+            # crash mid-send, startup recovery sees the pending row and does
+            # not send the same email twice.
+            send_id = self.db.x(
+                "INSERT INTO sends(lead_id,inbox,step,message_id,subject,sent_at,dry_run,status)"
+                " VALUES(?,?,?,?,?,?,?,'pending')", (lead["id"], inbox["email"], step,
+                msg["Message-ID"], msg["Subject"], D.now_iso(), int(self.cfg["dry_run"]))).lastrowid
+            self.db.update_lead(lead["id"], status=D.SENDING)
+
+            def undo(lead=lead, send_id=send_id):
+                # SMTP refused it, so nothing went out: drop the pending row
+                self.db.x("DELETE FROM sends WHERE id=?", (send_id,))
+                self.db.update_lead(lead["id"], status=lead["status"])
             try:
                 deliver(self.cfg, inbox, msg)
             except PermanentRecipientError as e:
+                undo()
                 self.db.update_lead(lead["id"], status=D.BOUNCED, last_error=str(e)[:500])
                 self.db.suppress(lead["email"], "hard bounce")
                 self.db.log(f"Hard bounce {lead['email']}: {e}", "warn")
                 continue
             except InboxError as e:
+                undo()
                 self.db.x("INSERT INTO inbox_state(inbox,paused_reason) VALUES(?,?) "
                           "ON CONFLICT(inbox) DO UPDATE SET paused_reason=excluded.paused_reason",
                           (inbox["email"], str(e)[:300]))
                 self.db.log(f"Inbox {inbox['email']} paused: {e}", "error")
                 continue
             except TransientError as e:
+                undo()
                 self._retry_or_fail(lead, e)
                 continue
+            except Exception:
+                undo()
+                raise
             self.pacer.mark(inbox["email"])
-            record_send(self.db, self.cfg, inbox["email"])
-            self.db.x("INSERT INTO sends(lead_id,inbox,step,message_id,subject,sent_at,dry_run)"
-                      " VALUES(?,?,?,?,?,?,?)", (lead["id"], inbox["email"], step,
-                      msg["Message-ID"], msg["Subject"], D.now_iso(), int(self.cfg["dry_run"])))
-            nxt = next_action_after(self.cfg, step)
-            self.db.update_lead(
-                lead["id"], step=step + 1, inbox=inbox["email"], retries=0, last_error=None,
-                thread_message_id=lead["thread_message_id"] or msg["Message-ID"],
-                status=D.ACTIVE if nxt else D.FINISHED, next_action_at=nxt)
+            self._mark_sent(lead, send_id, inbox["email"], step, msg["Message-ID"], "sent")
             tag = "[DRY RUN] " if self.cfg["dry_run"] else ""
             self.db.log(f"{tag}Sent step {step + 1} to {lead['email']} via {inbox['email']}")
+
+    def _mark_sent(self, lead, send_id, inbox_email, step, message_id, status):
+        self.db.x("UPDATE sends SET status=? WHERE id=?", (status, send_id))
+        record_send(self.db, self.cfg, inbox_email)
+        nxt = next_action_after(self.cfg, step)
+        self.db.update_lead(
+            lead["id"], step=step + 1, inbox=inbox_email, retries=0, last_error=None,
+            thread_message_id=lead["thread_message_id"] or message_id,
+            status=D.ACTIVE if nxt else D.FINISHED, next_action_at=nxt)
+
+    # --- startup recovery ---------------------------------------------------
+    def recover_interrupted_sends(self):
+        """Leads left in 'sending' mean we crashed between SMTP and recording
+        the result. The email may have gone out, so we assume it did (never
+        risk emailing someone twice) and move the lead on."""
+        n = 0
+        for lead in self.db.q("SELECT * FROM leads WHERE status=?", (D.SENDING,)):
+            pending = self.db.one("SELECT * FROM sends WHERE lead_id=? AND status='pending' "
+                                  "ORDER BY id DESC LIMIT 1", (lead["id"],))
+            if pending:
+                self._mark_sent(lead, pending["id"], pending["inbox"], pending["step"],
+                                pending["message_id"], "unconfirmed")
+                self.db.log(f"Recovered interrupted send to {lead['email']} (step "
+                            f"{pending['step'] + 1}): treated as sent so it isn't sent twice", "warn")
+            else:
+                self.db.update_lead(lead["id"], status=D.ACTIVE if lead["step"] else D.READY)
+            n += 1
+        return n
+
+    def reset_dry_run_progress(self):
+        """Dry-run 'sends' never reached anyone. When running live, put every
+        lead back to the step its REAL sends reached, and rebuild inbox usage
+        and warmup from real sends only."""
+        ids = [r["lead_id"] for r in self.db.q(
+            "SELECT DISTINCT lead_id FROM sends WHERE dry_run=1")]
+        if not ids:
+            return 0
+        seq = self.cfg["sequence"]
+        reset = 0
+        for lid in ids:
+            lead = self.db.one("SELECT * FROM leads WHERE id=?", (lid,))
+            if not lead or lead["status"] not in (D.ACTIVE, D.FINISHED, D.SENDING, D.FAILED):
+                continue
+            live = self.db.q("SELECT * FROM sends WHERE lead_id=? AND dry_run=0 ORDER BY step",
+                             (lid,))
+            true_step = live[-1]["step"] + 1 if live else 0
+            if lead["step"] == true_step and lead["status"] != D.SENDING:
+                continue
+            if true_step == 0:
+                status = D.READY if lead["icebreaker"] else (
+                    D.VERIFIED if lead["verify_status"] == "valid" else D.NEW)
+                self.db.update_lead(lid, step=0, status=status, inbox=None,
+                                    thread_message_id=None, next_action_at=None, retries=0)
+            else:
+                last = datetime.fromisoformat(live[-1]["sent_at"])
+                if true_step < len(seq):
+                    nxt = (last + timedelta(days=seq[true_step].get("wait_days", 3))
+                           ).isoformat(timespec="seconds")
+                    status = D.ACTIVE
+                else:
+                    nxt, status = None, D.FINISHED
+                self.db.update_lead(lid, step=true_step, status=status, inbox=live[0]["inbox"],
+                                    thread_message_id=live[0]["message_id"],
+                                    next_action_at=nxt, retries=0)
+            reset += 1
+        self.db.x("DELETE FROM sends WHERE dry_run=1")
+        self._rebuild_inbox_usage()
+        self.db.log(f"Live mode: removed dry-run sends and reset {reset} leads to their real "
+                    "progress, so nobody skips an email")
+        return reset
+
+    def _rebuild_inbox_usage(self):
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(self.cfg["sender"]["timezone"])
+        usage, first = {}, {}
+        for r in self.db.q("SELECT inbox, sent_at FROM sends WHERE dry_run=0"):
+            day = datetime.fromisoformat(r["sent_at"]).astimezone(tz).date().isoformat()
+            usage[(r["inbox"], day)] = usage.get((r["inbox"], day), 0) + 1
+            first[r["inbox"]] = min(first.get(r["inbox"], day), day)
+        self.db.x("DELETE FROM inbox_usage")
+        for (ib, day), n in usage.items():
+            self.db.x("INSERT INTO inbox_usage(inbox,day,sent) VALUES(?,?,?)", (ib, day, n))
+        self.db.x("UPDATE inbox_state SET first_send_day=NULL")
+        for ib, day in first.items():
+            self.db.x("INSERT INTO inbox_state(inbox,first_send_day) VALUES(?,?) "
+                      "ON CONFLICT(inbox) DO UPDATE SET first_send_day=excluded.first_send_day",
+                      (ib, day))
+
+    def startup(self):
+        self.recover_interrupted_sends()
+        if not self.cfg["dry_run"]:
+            self.reset_dry_run_progress()
 
     def stage_replies(self):
         rcfg = self.cfg["reply_tracking"]
@@ -180,6 +283,7 @@ class Engine:
                 self.db.log(f"{stage.__name__} error: {e!r}", "error")
 
     def run_forever(self):
+        self.startup()
         self.db.log("Engine started" + (" in DRY RUN mode" if self.cfg["dry_run"] else ""))
         while not self.stop_event.is_set():
             self.tick()

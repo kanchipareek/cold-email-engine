@@ -19,7 +19,8 @@ it can handle around 10k emails a month, but only if you connect enough inboxes 
 - **follows up** in the same email thread, from the same inbox
 - **watches your inbox** every 10 min. a reply stops the follow-ups. "unsubscribe" blocks that person forever. bounces get blocked. out-of-office replies get ignored
 - **stops itself** if more than 4% of emails bounce in a week, so your domains don't get wrecked
-- **picks up where it left off** if it crashes or you close your laptop. everything gets saved as it goes
+- **picks up where it left off** if it crashes or you close your laptop. everything gets saved as it goes. it also saves each email *before* sending it, so if it crashes mid-send it won't email the same person twice on restart
+- **dry runs don't count.** when you switch to live, anything that only "sent" in dry run gets reset, so nobody skips email 1
 - **has a dashboard** at http://127.0.0.1:5050 with an on/off button, stats, and a button to retry leads that failed
 
 ---
@@ -110,6 +111,7 @@ every email includes your name, address and a way to unsubscribe, and unsubscrib
 ```bash
 python tests/test_e2e.py   # runs against a local fake mail server, no real email
 python tests/test_llm.py   # runs against a fake ai server
+python tests/test_fixes.py # dry run reset, temporary rejections, crash recovery
 ```
 
 one thing i haven't tested yet: reply tracking against a real gmail or outlook inbox. it's only been tested with sample emails. if you try it, let me know how it goes.

@@ -148,7 +148,12 @@ def deliver(cfg, inbox, msg):
     except smtplib.SMTPAuthenticationError as e:
         raise InboxError(f"Login failed: {e}") from e
     except smtplib.SMTPRecipientsRefused as e:
-        raise PermanentRecipientError(str(e)) from e
+        codes = [code for code, _ in e.recipients.values()]
+        # 5xx = permanent (no such user). 4xx = temporary (greylisting,
+        # mailbox busy, rate limited): retry later, don't block the lead.
+        if codes and all(500 <= c < 600 for c in codes):
+            raise PermanentRecipientError(str(e)) from e
+        raise TransientError(f"Temporary recipient rejection: {e}") from e
     except smtplib.SMTPResponseException as e:
         if 500 <= e.smtp_code < 600 and e.smtp_code not in (552,):
             if e.smtp_code in (550, 551, 553) and b"spam" not in (e.smtp_error or b"").lower():

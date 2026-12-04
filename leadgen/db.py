@@ -26,7 +26,8 @@ CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status, next_action_at);
 CREATE TABLE IF NOT EXISTS sends (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     lead_id INTEGER, inbox TEXT, step INTEGER,
-    message_id TEXT, subject TEXT, sent_at TEXT, dry_run INTEGER
+    message_id TEXT, subject TEXT, sent_at TEXT, dry_run INTEGER,
+    status TEXT NOT NULL DEFAULT 'sent'
 );
 CREATE INDEX IF NOT EXISTS idx_sends_msgid ON sends(message_id);
 
@@ -53,9 +54,10 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 # Pipeline states
 NEW, VERIFIED, INVALID, READY, ACTIVE = "new", "verified", "invalid", "ready", "active"
+SENDING = "sending"   # email handed to SMTP, result not recorded yet
 REPLIED, BOUNCED, UNSUBSCRIBED, FINISHED, FAILED = (
     "replied", "bounced", "unsubscribed", "finished", "failed")
-ALL_STATES = [NEW, VERIFIED, INVALID, READY, ACTIVE, REPLIED, BOUNCED,
+ALL_STATES = [NEW, VERIFIED, INVALID, READY, SENDING, ACTIVE, REPLIED, BOUNCED,
               UNSUBSCRIBED, FINISHED, FAILED]
 
 
@@ -71,6 +73,9 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        cols = [r[1] for r in self.conn.execute("PRAGMA table_info(sends)")]
+        if "status" not in cols:  # databases created before this column existed
+            self.conn.execute("ALTER TABLE sends ADD COLUMN status TEXT NOT NULL DEFAULT 'sent'")
         self.conn.commit()
 
     def q(self, sql, args=()):
