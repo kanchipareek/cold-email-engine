@@ -130,4 +130,8 @@ leadgen/web.py          the dashboard
 tests/                  tests
 ```
 
+## thanks
+
+- [@pranavgawai_](https://x.com/pranavgawai_) for catching three real bugs before anyone tried real inboxes: dry runs moving leads ahead, temporary smtp rejections being treated as permanent, and possible double sends after a crash
+
 built with claude. mit license, do whatever you want with it.
